@@ -30,6 +30,7 @@ Environment variables used:
     ZTI_CURSOR_INSERT
     ZTI_CURSOR_REPLACE
     ZTI_SECLEVEL (see tnz.py)
+    ZTI_STATUS (line for a one-row status line)
     ZTI_TITLE
     _BPX_TERMPATH (see _termlib.py)
 
@@ -1594,12 +1595,20 @@ HELP and HELP KEYS commands for more information.
         row1 = 1
         col1 = 1
 
+        # ZTI_STATUS=line puts the status on the bottom row of the
+        # terminal instead of a header and footer, so it needs one
+        # spare row rather than four.
+        status_line = (os.getenv("ZTI_STATUS", "").lower() == "line" and
+                       rows > maxrow)
+
         # check for room for header (and footer)
         room_for_header = True
-        if (maxrow + 3) > rows:
+        if status_line or (maxrow + 3) > rows:
             room_for_header = False
 
-        if rows > maxrow:
+        if status_line:
+            row1 = 1 + ((rows - 1 - maxrow) // 2)
+        elif rows > maxrow:
             row1 = 1 + ((rows - maxrow) // 2)
         if cols > maxcol:
             col1 = 1 + ((cols - maxcol) // 2)
@@ -1744,6 +1753,16 @@ HELP and HELP KEYS commands for more information.
 
             _logger.debug("after drawing header/footer")
 
+        # Draw status line
+
+        if (status_line and
+            (rewrite or
+             rewrite_cursor or
+             rewrite_keylock or
+             rewrite_status)):
+            self.__draw_status_line(tns, session, rows - 1, xpos,
+                                    min(cols, maxcol), currow, curcol)
+
         # Draw 3270 terminal screen
 
         dirty_ranges = self.__dirty_ranges
@@ -1780,6 +1799,62 @@ HELP and HELP KEYS commands for more information.
             _logger.debug("after drawing terminal")
 
         _logger.debug("end __display")
+
+    def __draw_status_line(self, tns, session, ypos, xpos, width,
+                           currow, curcol):
+        """Draw the one-row status line (ZTI_STATUS=line).
+
+        The whole row is redrawn each time, in reverse video. The
+        KeyLock field is shown in normal video while the keyboard is
+        locked, as the header highlights it.
+        """
+        maxrow = tns.maxrow
+        maxcol = tns.maxcol
+        rlen = len(str(maxrow))
+        clen = len(str(maxcol))
+        clock = ati.ati.time
+
+        if tns.ddm_in_progress():
+            bytecnt = "?"
+            download = tns.download()
+            if hasattr(download, "bytecnt"):
+                bytecnt = download.bytecnt
+
+            parts = [(f" File transfer in progress ({bytecnt} bytes)",
+                      False)]
+        else:
+            keylock = ati.value("KEYLOCK", trace=False)
+            parts = [
+                (" Cursor=(" +
+                 rexx.right(str(currow), rlen) + "," +
+                 rexx.right(str(curcol), clen) + ")  Size=(" +
+                 str(maxrow) + "," + str(maxcol) + ")  ", False),
+                ("KeyLock=" + keylock, keylock == "1"),
+                ("  Session=" + session, False),
+            ]
+
+        used = sum(len(text) for text, _ in parts)
+        gap = width - used - len(clock) - 1
+        if gap > 0:
+            parts.append((" " * gap + clock + " ", False))
+
+        xpos2 = xpos
+        for text, locked in parts:
+            text = text[:max(0, xpos + width - xpos2)]
+            if not text:
+                break
+
+            if locked:
+                attr = termlib.A_NORMAL
+            else:
+                attr = termlib.A_REVERSE
+
+            self.__tty_write(ypos, xpos2, text, attr)
+            xpos2 += len(text)
+
+        if xpos2 < xpos + width:
+            self.__tty_write(ypos, xpos2, " " * (xpos + width - xpos2),
+                             termlib.A_REVERSE)
 
     def __install_plugins(self):
         from importlib.metadata import entry_points
