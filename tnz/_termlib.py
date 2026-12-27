@@ -1012,8 +1012,7 @@ class Term():
     @classmethod
     @_log_errors
     def cbreak_raw(cls):
-        """Enable terminal cbreak mode with raw character delivery.
-        """
+        """Enable terminal cbreak mode with raw character delivery."""
         _logger.debug("cbreak_raw()")
 
         termi_fd = cls.__termi_fd

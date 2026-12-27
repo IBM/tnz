@@ -408,6 +408,7 @@ class Ati():
         Usage Notes:
 
             - Do NOT drop SESSION when running in an asyncio event loop.
+              Socket shutdown will be incomplete.
         """
         self.__logcode("drop%s", args)
 
@@ -1236,6 +1237,7 @@ class Ati():
                         raise AtiError("no reset but keylock in loop")
 
                 self.__refresh(tout)
+                # FIXME what if different tns/session now?
                 if self.__sescheck():
                     return 12
 
@@ -1636,14 +1638,12 @@ class Ati():
             # characters on the screen. A refresh allows
             # the host to erase the characters just put on
             # the screen.
-            # do a full refresh without suspending
             try:
                 asyncio.get_running_loop()
             except RuntimeError:
+                # do a full refresh without really suspending
                 self.__refresh()  # good practice?
-            else:  # cannot refresh in loop, but not really necessary
-                self.__refresh_vars()
-
+                # FIXME what if different tns/session now?
         else:
             self.__refresh_vars()
 
@@ -1943,6 +1943,7 @@ class Ati():
         byte_count = 0
         if session in self.__session_tnz:
             self.__refresh()
+            # FIXME what if different tns/session now?
             byte_count = self.__ses_bytes()
         else:
             session = ""
@@ -1953,14 +1954,11 @@ class Ati():
             func = expr
             expr = False
 
-        loopcnt = 0
-        sleepcnt = 0
         again = True
         tout = timeout
         otime = time.time()
         etime = otime+timeout
         while again:
-            loopcnt += 1
             logger = self.__gv["logger"]
             logger.debug("                >>> tout = %d", tout)
 
@@ -2000,7 +1998,6 @@ class Ati():
                 if (session == nsession) and (byte_count == nbytecnt):
                     rrv = self.__refresh(tout, keylock=False)
             elif tout > 0:
-                sleepcnt += 1
                 if self.__loop:
                     self.__loop.run_until_complete(asyncio.sleep(tout))
                 else:
@@ -2189,69 +2186,38 @@ class Ati():
     # internal methods
 
     def _new_session(self, name, /, *, verifycert=None):
+        """Create and connect a new session in the event loop.
+
+        Args:
+            name: The name of the session.
+            verifycert: Optional SSL certificate verification setting.
+
+        Raises:
+            AtiError: If session name already exists or connect fails.
+        """
         self.__set_session(
             name,
             check=True,
-            in_loop=True,
             lognew=True,
             verifycert=verifycert,
         )
 
     async def _wait_async(self, *args):
-        """Wait for either a specific time limit or for a specified
-        wait condition to be satisfied.
+        """Wait asynchronously for a time limit or condition.
 
-        Usage/Syntax:
+        Args:
+            *args: Optional timeout (seconds or '[[hh:]mm:]ss') and/or
+                condition (boolean or callable returning a bool).
 
-            wait([{ss | '[[hh:]mm:]ss'}])
-            wait([{ss | '[[hh:]mm:]ss'},] {bool | callable})
+        Returns:
+            int: Return code (and internal RC value):
+                0: Wait time expired before expression was satisfied.
+                1: Expression was satisfied before wait time expired.
+                12: Session lost or undefined.
 
-        hh
-            Represents the number of hours to wait.
-
-        mm
-            Represents the number of minutes to wait.
-
-        ss
-            Represents the number of seconds to wait.
-
-        :
-            A delimiter that separates the hour, minute, and second.
-
-        bool
-            An expression that evaluates to True or False.
-
-        callable
-            An expression in the form of a callable (e.g. lambda)
-            that returns a bool. This is a sync (not async) function
-            that should not suspend.
-
-
-        Usage Notes:
-
-            - The wait function will return upon a True expression
-              (or when the wait time is exceeded).
-
-            - The wait function will continuously request updates of
-              the current host session screen. A wait time of 0 will
-              cause a host screen update to occur and ATI processing
-              to continue immediately.
-
-            - If no time is specified, the wait time will be the
-              value of the program variable MAXWAIT.
-
-            - The condition is checked once every second unless the
-              value of the internal variable, WAITSLEEP, is changed.
-
-        Return Codes (return value and internal variable RC):
-
-             0  The wait time expired before the expression was
-                satisfied.
-
-             1  The expression was satisfied before the wait time
-                expired.
-
-            12  Session lost or undefined.
+        Raises:
+            ValueError: If wrong number of arguments are passed.
+            AtiError: If ONERROR is set and a wait timeout occurs.
         """
         justtime = False
         timeout = self.__gv["MAXWAIT"]
@@ -2288,14 +2254,11 @@ class Ati():
             func = expr
             expr = False
 
-        loopcnt = 0
-        sleepcnt = 0
         again = True
         tout = timeout
         otime = time.time()
         etime = otime+timeout
         while again:
-            loopcnt += 1
             logger = self.__gv["logger"]
             logger.debug("                >>> tout = %d", tout)
 
@@ -2554,6 +2517,7 @@ class Ati():
         Handle running the Zti cmdloop for user interaction."""
         from .zti import ZtiMainThread  # TODO Make AtiMainThread instead?
 
+        assert not self.__loop or not self.__loop.is_running()
         session = self.session
         tns = self.__session_tnz[session]
         try:
@@ -2582,27 +2546,23 @@ class Ati():
         return rval if rval in (-1, -2) else 1  # -2, -1, or 1
 
     async def __refresh_async(self, timeout=0, keylock=True):
-        """Perform I/O.
+        """Perform asynchronous session I/O.
 
-        When zti is involved, downstream of zti.wait
-        there may be calls to this function. It is
-        unexpected for that to occur with a non-zero
-        timeout. When allowed, zti methods do not
-        expect to get back into zti methods.
+        Args:
+            timeout (int): Seconds to wait for I/O. Defaults to 0.
+            keylock (bool): Whether to check keylock state changes.
+                Defaults to True.
 
-        Return -1 if user is forcing timeout.
+        Returns:
+            int: Status code:
+                -2: User forced condition satisfied (SKIP).
+                -1: User forced timeout.
+                0: Timeout occurred with no screen change or key unlock.
+                1: Condition satisfied (screen changed or key unlocked).
+                12: Session lost or undefined.
 
-        Return -2 if user is forcing condition satisfied.
-
-        Return 0 if timeout occurred.
-            The screen did not change.
-            The keyboard did not unlock.
-
-        Return 1 if condition satisfied.
-            It may be that the screen changed.
-            It may be that the keyboard has unlocked.
-
-        Return 12 if session lost.
+        Raises:
+            AtiError: If already in a wait when timeout is non-zero.
         """
         self.__log_check()
         logger = self.__gv["logger"]
@@ -2789,7 +2749,6 @@ class Ati():
         verifycert,
         lognew,
         check=False,
-        in_loop=False,
     ):
         unam = str(name).upper().strip()
 
@@ -2809,14 +2768,17 @@ class Ati():
                 (unam == self.session and unam != "NONE")):
             # existing session
             if check:
-                raise AtiError(f"Session {unam} already exists")
+                raise AtiError(f"Session {unam} established previously")
 
             if verifycert is not None:
                 raise AtiError("Used verifycert with old session")
 
             self.__gv["SESSION"] = unam
-            if not in_loop:  # if expected okay to refresh (stale "ok")
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
                 self.__refresh()
+                # FIXME what if different tns/session now?
 
             if self.__sescheck(trace=False):
                 return
@@ -2862,18 +2824,11 @@ class Ati():
                     self.__shell_mode()
                     traceback.print_exc()
 
-        if in_loop:
-            if loop := self.__loop:
-                if loop is not asyncio.get_running_loop():
-                    raise RuntimeError("using wrong loop")
-            else:
-                loop = asyncio.get_running_loop()
-                self.__event, self.__loop = asyncio.Event(), loop
-
-            connect()
-        else:
-            loop = self.__loop
-            if not loop:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:  # not in loop
+            loop_is_running = False
+            if not (loop := self.__loop):
                 loop = asyncio.new_event_loop()
                 atexit.register(self.__close)  # help with loop shutdown
 
@@ -2881,6 +2836,14 @@ class Ati():
             loop.stop()
             loop.run_forever()
             self.__loop = loop
+        else:  # in loop
+            loop_is_running = True
+            if self.__loop is None:
+                self.__event, self.__loop = asyncio.Event(), loop
+            elif self.__loop is not loop:
+                raise RuntimeError("using wrong loop")
+
+            connect()
 
         if not tns:
             self.__sescheck(8, trace=False)
@@ -2930,8 +2893,9 @@ class Ati():
         if device_type:
             tns.terminal_type = device_type
 
-        if not in_loop:  # if expected okay to refresh (stale "ok")
+        if not loop_is_running:
             self.__refresh()
+            # FIXME what if different tns/session now?
             if not self.__sescheck(8, trace=False):
                 self.rc = 0
 
@@ -3063,14 +3027,28 @@ class Ati():
 
     @property
     def curcol(self):
-        """Cursor column value for current session.
+        """int: Cursor column position on the current host screen.
+
+        The value ranges from 1 to MAXCOL (the width of the host
+        screen). Returns 0 if no host session is defined.
+
+        Returns:
+            int: The 1-based cursor column position (1 to maxcol), or
+                0 if no host session is defined.
         """
         self.__refresh_vars()
         return self.__gv["CURCOL"]
 
     @property
     def currow(self):
-        """Cursor row value for current session.
+        """int: Cursor row position on the current host screen.
+
+        The value ranges from 1 to MAXROW (the length of the host
+        screen). Returns 0 if no host session is defined.
+
+        Returns:
+            int: The 1-based cursor row position (1 to maxrow), or
+                0 if no host session is defined.
         """
         self.__refresh_vars()
         return self.__gv["CURROW"]
@@ -3137,14 +3115,26 @@ class Ati():
 
     @property
     def maxcol(self):
-        """Maximum column value for current session.
+        """int: Number of columns used by the current host screen.
+
+        Returns 0 if no host session is defined.
+
+        Returns:
+            int: Total column width of the host screen (for example,
+                80 for Model 2), or 0 if no host session is defined.
         """
         self.__refresh_vars()
         return self.__gv["MAXCOL"]
 
     @property
     def maxrow(self):
-        """Maximum row value for current session.
+        """int: Number of rows used by the current host screen.
+
+        Returns 0 if no host session is defined.
+
+        Returns:
+            int: Total row height of the host screen (for example,
+                24 for Model 2), or 0 if no host session is defined.
         """
         self.__refresh_vars()
         return self.__gv["MAXROW"]
@@ -3478,9 +3468,26 @@ class Ati():
 
     @property
     def onerror(self):
-        """Control error handler
+        """bool: Control whether the ATI error handler is enabled.
 
-        Turns the error handler on or off.
+        Turns the built-in ATI error handler on or off. When enabled
+        (True), a timeout on a conditional `wait` triggers the error
+        handler (invoking interactive ZTI error handling or raising an
+        `AtiError`). When disabled (False), a conditional `wait`
+        timeout sets `rc` to 0 and execution continues normally.
+
+        Returns:
+            bool: True if the error handler is active, False otherwise.
+
+        Notes:
+            A wait timeout occurs when a `wait` condition expression
+            does not evaluate to True within the specified time limit.
+
+            Pure time delays without a condition (for example,
+            `wait(5)`) never invoke the error handler upon timeout.
+
+            Set `onerror` to False (or 0) when program logic is
+            designed to test for a wait timeout by checking `rc == 0`.
         """
         return self.__gv["ONERROR"]
 
@@ -4010,17 +4017,28 @@ when.__doc__ = Ati.when.__doc__
 
 
 def run(fn, *args, **kwargs):
-    """Run fn(*args, **kwargs) in a thread with a zti instance and
-    return the return value. When a zti instance cannot be created, fn
-    is called in the current thread.
+    """Run fn(*args, **kwargs) in a thread with a zti instance.
 
-    If no kwargs and args is a single coroutine, asyncio.run is used to
-    run the coroutine."""
+    When a zti instance cannot be created, fn is called in the current
+    thread. If no kwargs and fn is awaitable with no args, asyncio.run
+    is used to run the awaitable.
+
+    Args:
+        fn: A callable or awaitable to run.
+        *args: Positional arguments passed to fn.
+        **kwargs: Keyword arguments passed to fn.
+
+    Returns:
+        The result of fn.
+
+    Raises:
+        Any exception raised by fn.
+    """
     from . import zti
     if zti.create():
         return zti.run(fn, *args, **kwargs)
 
-    if not args and not kwargs and asyncio.iscoroutine(fn):
+    if not args and not kwargs and inspect.isawaitable(fn):
         return asyncio.run(fn)
 
     return fn(*args, **kwargs)

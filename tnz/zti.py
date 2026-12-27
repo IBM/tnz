@@ -57,6 +57,7 @@ import asyncio
 import atexit
 import cmd
 import concurrent.futures
+import inspect
 import logging
 import os
 import platform
@@ -90,7 +91,7 @@ class Zti(cmd.Cmd):
     def __del__(self):
         """Zti destructor
         """
-        self.__bg_wait_end()
+        self.__loop_stop()
         # do not switch to shell mode here
         # doing so may log and logging may encounter errors
         # if this is being done during shutdown
@@ -144,6 +145,7 @@ class Zti(cmd.Cmd):
         self.__queue_ati = None  # requests for ati thread
         self.__future = None
         self.__interrupted = False  # run() interrupted by KeyboardInterrupt
+        self.__using_queue_ati = False
         self.__tty_mode = 0  # 0=shell, 1=prog
         self.__has_color = None
 
@@ -193,6 +195,24 @@ class Zti(cmd.Cmd):
     def cmdloop(self, intro=None):
         """Override cmd.Cmd.cmdloop to handle KeyboardInterrupt.
         """
+        if not self.__thread_ati:
+            def ati_server():
+                q_main = self.__queue_main
+                q_ati = self.__queue_ati
+                try:
+                    self.__using_queue_ati = True
+                    self.__loop_start()
+                    return self.__request(
+                        q_main,
+                        q_ati,
+                        self.cmdloop,
+                        intro=intro,
+                    )
+                finally:
+                    self.__using_queue_ati = False
+
+            return self.run(ati_server)
+
         if self.__thread_ati is threading.current_thread():
             # The command loop must run in the main thread. The ati
             # thread needs to be free to serve requests (such as the
@@ -212,26 +232,20 @@ class Zti(cmd.Cmd):
                 self.pend_intro = intro
                 intro = ""
 
-        started = self.__ati_thread_start()
-        try:
-            while True:
-                try:
-                    text = intro
-                    intro = ""
-                    super().cmdloop(intro=text)
-                    return
+        while True:
+            try:
+                text = intro
+                intro = ""
+                super().cmdloop(intro=text)
+                return
 
-                except KeyboardInterrupt:
-                    self.__shell_mode()
-                    print("\nKeyboardInterrupt")
+            except KeyboardInterrupt:
+                self.__shell_mode()
+                print("\nKeyboardInterrupt")
 
-                except BaseException:
-                    self.postloop()
-                    raise
-        finally:
-            self.__bg_wait_end()
-            if started:
-                self.__ati_thread_stop()
+            except BaseException:
+                self.postloop()
+                raise
 
     def complete_goto(self, text, line, begidx, endidx):
         textu = text.upper()
@@ -335,7 +349,7 @@ class Zti(cmd.Cmd):
         if len(self.downloads) <= 0:
             print(">>> No downloads to discard")
 
-        self.__bg_wait_end()  # needed
+        self.__loop_stop()  # needed
 
         if arg.lower() == "all":
             while self.downloads:
@@ -363,7 +377,7 @@ class Zti(cmd.Cmd):
         # Debug display for current session.
         # This is intentionally not a docstring so that DISPLAY will not
         # appear as a 'documented command'.
-        self.__bg_wait_end()
+        self.__loop_stop()
         tns = ati.ati.get_tnz()
         if tns:
             print(tns.scrstr())
@@ -371,7 +385,7 @@ class Zti(cmd.Cmd):
     def do_downloads(self, arg):
         """List downloads.
         """
-        self.__bg_wait_end()
+        self.__loop_stop()
         self.__downcnt = len(self.downloads)
         for i in range(0, self.__downcnt):
             download = self.downloads[i]
@@ -390,7 +404,7 @@ class Zti(cmd.Cmd):
 
         This is also modelled after the ATI DROP statement.
         """
-        self.__bg_wait_end()
+        self.__loop_stop()
         if self.single_session and "SESSION" in arg.upper().split():
             self.single_session = False
 
@@ -422,7 +436,7 @@ class Zti(cmd.Cmd):
         # This is intentionally not a docstring so that FIELDS will not
         # appear as a 'documented command'.
 
-        self.__bg_wait_end()
+        self.__loop_stop()
         tns = ati.ati.get_tnz()
         if not tns:
             return
@@ -477,7 +491,7 @@ class Zti(cmd.Cmd):
         command and the ATI GOTO EXEC. It is NOT modelled after the
         ATI GOTO statement.
         """
-        self.__bg_wait_end()
+        self.__loop_stop()
         sessions = ati.ati.sessions
 
         if arg == "?":
@@ -644,7 +658,7 @@ class Zti(cmd.Cmd):
         print(">>> HOST command not supported. Consider SHELL.")
 
     def do_lines(self, arg):
-        self.__bg_wait_end()
+        self.__loop_stop()
         tns = ati.ati.get_tnz()
         if not tns:
             return
@@ -668,7 +682,7 @@ class Zti(cmd.Cmd):
         if len(self.downloads) <= 0:
             print(">>> No downloads to receive")
 
-        self.__bg_wait_end()  # needed
+        self.__loop_stop()  # needed
 
         download = self.downloads[0]
         name = download.file.name
@@ -711,7 +725,7 @@ class Zti(cmd.Cmd):
             print("new session name required")
             return
 
-        self.__bg_wait_end()
+        self.__loop_stop()
         ati.rename(arg)
 
     def do_return(self, arg):
@@ -756,7 +770,7 @@ class Zti(cmd.Cmd):
             print(f"{name} IS WRITE-ONLY")
             return
 
-        self.__bg_wait_end()
+        self.__loop_stop()
 
         value = ati.ati[arg]
         if value is not None:
@@ -783,7 +797,7 @@ class Zti(cmd.Cmd):
     def do_session(self, arg):
         """Get information about the current session.
         """
-        self.__bg_wait_end()
+        self.__loop_stop()
         tns = ati.ati.get_tnz()
         if not tns:
             print("NONE")
@@ -843,7 +857,7 @@ class Zti(cmd.Cmd):
             print("variable name required")
             return
 
-        self.__bg_wait_end()
+        self.__loop_stop()
 
         name = rexx.word(arg, 1)
         value = rexx.subword(arg, 2)
@@ -870,7 +884,7 @@ class Zti(cmd.Cmd):
         HOSTCODE and the host screen is being displayed due to an
         interactive trace command being entered.
         """
-        self.__bg_wait_end()
+        self.__loop_stop()
         self.__prog_mode()
         self.__run_loop(self.__r2d2(self.stdscr, _WAIT_FOREVER, -1))
 
@@ -929,7 +943,7 @@ class Zti(cmd.Cmd):
         # This is intentionally not a docstring so that STRS will not
         # appear as a 'documented command'.
 
-        self.__bg_wait_end()
+        self.__loop_stop()
         tns = ati.ati.get_tnz()
         if not tns:
             return
@@ -1009,7 +1023,7 @@ class Zti(cmd.Cmd):
 
     def do_upload(self, arg):
 
-        self.__bg_wait_end()
+        self.__loop_stop()
         tns = ati.ati.get_tnz()
         if not tns:
             print("No session")
@@ -1193,7 +1207,7 @@ HELP KEYS commands for more information.
                 self.do_downloads("")
 
             self.__update_prompt()  # according to SESSION
-            self.__bg_wait_start()
+            self.__loop_start()
 
         return False
 
@@ -1202,7 +1216,7 @@ HELP KEYS commands for more information.
 
         Command prompt terminating
         """
-        self.__bg_wait_end()
+        self.__loop_stop()
 
         if self.stdscr:
             self.__shell_mode()
@@ -1224,7 +1238,7 @@ HELP KEYS commands for more information.
         Initialize
         """
         self.__update_prompt()  # according to SESSION
-        self.__bg_wait_start()
+        self.__loop_start()
 
     def print_stack(self, exc=False):
         self.__shell_mode()
@@ -1245,44 +1259,58 @@ HELP KEYS commands for more information.
     def run(self, fn, *args, **kwargs):
         """Run fn(*args, **kwargs) in a new thread and wait for it.
 
-        The thread may request that functions be run in the main
-        thread through self.__queue_main (see __run_main).
-        Returns the result of fn or raises its exception.
+        While waiting, the calling thread services requests from fn
+        (such as setting up signal handlers or running the command
+        loop) that must be performed in the calling thread.
 
         When KeyboardInterrupt is raised in the main thread while
         waiting, the event loop is stopped so that fn is not left
         waiting on a session. fn then sees KeyboardInterrupt the
-        next time it waits on the event loop. A fn that is not
-        waiting on the event loop (for example, time.sleep) is not
-        interrupted.
+        next time it waits on the event loop.
+
+        Args:
+            fn: A callable to run in the new thread.
+            *args: Positional arguments passed to fn.
+            **kwargs: Keyword arguments passed to fn.
+
+        Returns:
+            The result of fn.
+
+        Raises:
+            Any exception raised by fn.
         """
-        started = self.__ati_thread_start()
-        self.__interrupted = False
+        future = concurrent.futures.Future()
 
-        def call():
+        def target():
+            if not future.set_running_or_notify_cancel():
+                return
             try:
-                return fn(*args, **kwargs)
+                future.set_result(fn(*args, **kwargs))
+            except BaseException as exc:
+                future.set_exception(exc)
+            finally:
+                self.__queue_main.put(future)  # end serving
 
-            except RuntimeError:
-                if self.__interrupted:  # event loop stopped by interrupt
-                    raise KeyboardInterrupt from None
-
-                raise
-
+        assert self.__thread_ati is None
+        self.__interrupted = False
         try:
-            return self.__run_ati(call)
-
-        except KeyboardInterrupt:
-            if self.__thread_ati is not threading.current_thread():
-                self.__interrupted = True
-                _, loop = ati.ati.get_asyncio_event_loop()
-                loop.call_soon_threadsafe(loop.stop)
-
-            raise
+            self.__queue_main = queue_main = queue.Queue()
+            self.__queue_ati = queue_ati = queue.Queue()
+            self.__thread_ati = thread = threading.Thread(target=target)
+            thread.start()
+            while True:
+                try:
+                    self.__serve(queue_main, future)
+                    return future.result()
+                except KeyboardInterrupt:
+                    self.__interrupted = True
 
         finally:
-            if started:
-                self.__ati_thread_stop()
+            self.__thread_ati = None
+            queue_ati.put(None)  # end the thread
+            thread.join()
+            self.__queue_main = None
+            self.__queue_ati = None
 
     def shell_mode(self):
         self.__shell_mode()
@@ -1340,19 +1368,24 @@ HELP KEYS commands for more information.
             return exc.fn()
 
     async def _wait_async(self, timeout=0, keylock=False):
-        """Wait for the screen to change
-           or keylock to change to zero.
+        """Wait asynchronously for screen change or keyboard unlock.
 
-           Called by ATI to wait/pause/sleep
-           when DISPLAY is ALL, HOST, or HOSTCODE.
+        Called by ATI when DISPLAY is ALL, HOST, or HOSTCODE.
 
-           Return values:
+        Args:
+            timeout (int): Seconds to wait. Defaults to 0.
+            keylock (bool): True to wait for keylock release. Defaults
+                to False.
 
-                0  The wait time expired
+        Returns:
+            int: Status code:
+                0: The wait time expired.
+                1: The condition was satisfied.
+                12: Session lost or undefined.
 
-                1  The condition was satisfied
-
-               12  Session lost or undefined
+        Raises:
+            ZtiMainThread: When running in main thread event loop and a
+                command prompt pause is required.
         """
         self.__prog_mode()
 
@@ -1397,6 +1430,14 @@ HELP KEYS commands for more information.
         return await coro
 
     def __wait_pause(self, keylock):
+        """Pause program execution and run the command loop.
+
+        Args:
+            keylock (bool): Whether wait was for keylock release.
+
+        Returns:
+            int: The wait return code set by the command loop.
+        """
         try:
             self.__in_script += 1
             if not keylock:
@@ -1498,40 +1539,13 @@ HELP and HELP KEYS commands for more information.
 
     # Private methods
 
-    def __ati_thread_start(self):
-        """Ensure the ati thread is running and serving __queue_ati.
+    def __loop_start(self):
+        """Start the background event loop if needed.
 
-        Returns True if this call started the thread, in which
-        case the caller must call __ati_thread_stop when done.
+        Keeps sessions alive while waiting at the command prompt.
         """
-        if self.__thread_ati:
-            return False  # already running
-
-        self.__queue_main = queue.Queue()
-        self.__queue_ati = queue.Queue()
-        self.__thread_ati = threading.Thread(
-            target=self.__serve, args=(self.__queue_ati,))
-        self.__thread_ati.start()
-        return True
-
-    def __ati_thread_stop(self):
-        if thread := self.__thread_ati:
-            self.__thread_ati = None
-            self.__queue_ati.put(None)  # end the thread
-            thread.join()
-            self.__queue_main = None
-            self.__queue_ati = None
-
-    def __bg_wait_start(self):
-        """Ensure the background
-           thread is running to keep
-           sessions alive while at
-           the command prompt.
-
-           Nothing is needed when the event loop is already
-           running (for example, the ati thread is awaiting a
-           request run in the main thread).
-        """
+        if not self.__using_queue_ati:
+            return
         if self.__future:
             return  # already running
 
@@ -1539,21 +1553,16 @@ HELP and HELP KEYS commands for more information.
             return  # no sessions
 
         loop = ati.ati.get_asyncio_event_loop()[1]
-        if loop.is_running():
-            return  # loop already keeping sessions alive
+        assert not loop.is_running()
 
         future = self.__future = concurrent.futures.Future()
         self.__queue_ati.put((future, loop.run_forever, (), {}))
 
-    def __bg_wait_end(self):
-        """Ensure the background
-           thread that may use
-           sessions is NOT running.
-           Needed so that command
-           processing can use the
-           sessions. And needed
-           so that application
-           can shut down.
+    def __loop_stop(self):
+        """Stop the background event loop if it is running.
+
+        Ensures session access is available for command processing
+        and application shutdown.
         """
         if not (future := self.__future):
             return  # not running
@@ -1924,7 +1933,7 @@ HELP and HELP KEYS commands for more information.
 
             def do_plugin(arg, entry=entry, **kwargs):
                 plugin = entry.load()
-                self.__bg_wait_end()
+                self.__loop_stop()
                 tb_count = self.__tb_count
                 plugin_goto = self.__plugin_goto
                 self.__plugin_goto = ""
@@ -2072,25 +2081,19 @@ HELP and HELP KEYS commands for more information.
         self.__tty_mode = 1
 
     def __run_loop(self, coro):
-        """Run coroutine coro on the ati event loop to completion
-        and return its result.
+        """Run coroutine coro on the ati event loop to completion.
 
-        When there is no ati thread, or when called from the ati
-        thread, or when the loop is not being run by the ati thread
-        (no sessions), the calling thread runs the loop until coro
-        completes.
+        Args:
+            coro: The coroutine to run.
 
-        Otherwise, the ati thread is made to run the loop (the
-        background wait). coro is submitted to that loop and this
-        thread waits for it to complete. While waiting, requests made
-        to the main thread (see __run_main and __run_main_async) are
-        served.
+        Returns:
+            The result of coro.
         """
         loop = ati.ati.get_asyncio_event_loop()[1]
         if self.__thread_ati in (None, threading.current_thread()):
             return loop.run_until_complete(coro)
 
-        self.__bg_wait_start()
+        self.__loop_start()
         if not self.__future and not loop.is_running():
             # no sessions, ati thread not running loop
             return loop.run_until_complete(coro)
@@ -2110,10 +2113,6 @@ HELP and HELP KEYS commands for more information.
         """
         # See https://en.wikipedia.org/wiki/Table_of_keyboard_shortcuts
         # when assigning keyboard shortcuts.
-
-        if self.__thread_ati:
-            if self.__thread_ati is not threading.current_thread():
-                return self.__run_ati(self.__r2d2, win, waitc, timeout)
 
         show = (waitc != _WAIT_GOTO)
         if waitc == _WAIT_NONE:
@@ -2866,11 +2865,21 @@ HELP and HELP KEYS commands for more information.
 
         self.stdscr.refresh(_win_callback=self.__set_event_fn())
 
-    def __request(self, to_queue, from_queue, fn, args, kwargs):
+    def __request(self, to_queue, from_queue, fn, *args, **kwargs):
         """Queue fn to to_queue and wait for it to complete.
 
         While waiting, functions requested through from_queue
         are run by the calling thread.
+
+        Args:
+            to_queue: Queue to send request to.
+            from_queue: Queue to serve while waiting.
+            fn: Function to execute.
+            *args: Positional arguments for fn.
+            **kwargs: Keyword arguments for fn.
+
+        Returns:
+            The return value of fn(*args, **kwargs).
         """
         future = concurrent.futures.Future()
         future.add_done_callback(from_queue.put)  # wake up when done
@@ -2879,55 +2888,53 @@ HELP and HELP KEYS commands for more information.
         return future.result()
 
     def __run_main(self, fn, *args, **kwargs):
-        """Execute fn(*args, **kwargs) in the main thread and return
-        the result. If running with dual threads and the current
-        thread is NOT the ati thread, it is assumed that the current
-        thread is the main thread - if not, presumably the called
-        function will raise an exception."""
+        """Execute fn(*args, **kwargs) in the main thread.
+
+        Args:
+            fn: Function to execute.
+            *args: Positional arguments for fn.
+            **kwargs: Keyword arguments for fn.
+
+        Returns:
+            The return value of fn(*args, **kwargs).
+        """
         if self.__thread_ati is threading.current_thread():
             # current is ati thread and main thread processing requests
             return self.__request(
-                self.__queue_main, self.__queue_ati, fn, args, kwargs)
+                self.__queue_main, self.__queue_ati, fn, *args, **kwargs)
 
         # not in ati thread, assume already in the main thread
         return fn(*args, **kwargs)
 
     async def __run_main_async(self, fn, *args, **kwargs):
-        """Execute fn(*args, **kwargs) in the main thread and return
-        the result. Do NOT call from main thread - call function
-        directly from main thread."""
+        """Execute fn(*args, **kwargs) in the main thread asynchronously.
+
+        Args:
+            fn: Function to execute.
+            *args: Positional arguments for fn.
+            **kwargs: Keyword arguments for fn.
+
+        Returns:
+            The return value of fn(*args, **kwargs).
+        """
         future = concurrent.futures.Future()
         self.__queue_main.put((future, fn, args, kwargs))
         return await asyncio.wrap_future(future)
 
-    def __run_ati(self, fn, *args, **kwargs):
-        """Run fn(*args, **kwargs) in the ati thread.
-
-        Called by the main thread. The request is added to the ati
-        thread queue, which is served by __run_main. Waits for fn
-        to complete, running any functions requested through
-        self.__queue_main in the meantime.
-        """
-        if self.__thread_ati:
-            if self.__thread_ati is not threading.current_thread():
-                self.__bg_wait_end()
-                return self.__request(
-                    self.__queue_ati, self.__queue_main, fn, args, kwargs)
-
-        # no ati thread, or already in the ati thread
-        return fn(*args, **kwargs)
-
     def __serve(self, request_queue, done=None):
         """Run requested functions from request_queue until told to stop.
 
-        Each request is a (future, fn, args, kwargs) tuple. The
-        outcome of fn is stored in the future. Stops when None is
-        queued, or when the done future is queued. A Future other
-        than done (left over from an abandoned wait) is ignored.
+        Args:
+            request_queue: Queue yielding (future, fn, args, kwargs)
+                tuples.
+            done: Optional sentinel future indicating when to stop.
         """
         while True:
             if (request := request_queue.get()) is None:
                 return
+
+            if isinstance(request, BaseException):
+                raise request
 
             if isinstance(request, concurrent.futures.Future):
                 if request is done:
@@ -3121,7 +3128,6 @@ HELP and HELP KEYS commands for more information.
         get the current terminal
         size recognized.
         """
-        self.__tstp = False  # no longer in prog mode, nothing to suspend
         if init:
             # need to make sure that
             # terminal size is refreshed
@@ -3196,7 +3202,7 @@ HELP and HELP KEYS commands for more information.
         input from tty.
 
         returns a null string if something happened
-        with the current session
+        with the current session or a different session is current
         """
         if refresh or (timeout != 0 and refresh is None):
             self.__refresh()
@@ -3745,11 +3751,22 @@ class _ZtiAbort(BaseException):
 
 
 class ZtiMainThread(BaseException):
-    """Raised from code running in the event loop that needs the
-    command prompt, which must be run in the main thread not in an
-    event loop."""
+    """Exception raised when command prompt is needed from main thread.
+
+    Raised from code running in the event loop that needs the
+    command prompt, which must be run in the main thread outside
+    the event loop.
+
+    Attributes:
+        fn: A callable to execute in the main thread.
+    """
 
     def __init__(self, fn):
+        """Initialize ZtiMainThread.
+
+        Args:
+            fn: A callable to execute in the main thread.
+        """
         super().__init__()
         self.fn = fn
 
@@ -3847,15 +3864,26 @@ Use the HELP and HELP KEYS commands for more information.
 
 
 def run(fn, *args, **kwargs):
-    """Run fn(*args, **kwargs) in a thread with a zti instance and
-    return the return value.
+    """Run fn(*args, **kwargs) in a thread with a zti instance.
 
-    If no kwargs and args is a single coroutine, asyncio.run is used to
-    run the coroutine."""
+    If no args or kwargs and fn is awaitable, asyncio.run is used to
+    run the awaitable.
+
+    Args:
+        fn: A callable or awaitable to run.
+        *args: Positional arguments passed to fn.
+        **kwargs: Keyword arguments passed to fn.
+
+    Returns:
+        The result of fn.
+
+    Raises:
+        Any exception raised by fn.
+    """
     if not (z := Zti._zti):
         z = Zti()
 
-    if not args and not kwargs and asyncio.iscoroutine(fn):
+    if not args and not kwargs and inspect.isawaitable(fn):
         return z.run(asyncio.run, fn)
 
     return z.run(fn, *args, **kwargs)

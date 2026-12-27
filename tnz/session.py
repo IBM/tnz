@@ -33,24 +33,19 @@ class Session():
     def __init__(self, name, /, *, ati=None, **kwargs):
         """Create (or attach to) the named session.
 
-        Parameters:
-            ati
-                The Ati instance that manages the session.
-
-            name
-                The name of the session.
-
-            kwargs
-                session24 or any of the session_ variables, for
-                example session_host, session_port, session_ssl,
+        Args:
+            name: The name of the session.
+            ati: The Ati instance that manages the session.
+            **kwargs: session24 or any session_ variables (for example
+                session_host, session_port, session_ssl,
                 session_ps_size, session_code_page,
                 session_tn_enhanced, session_lu_name or
-                session_device_type.
+                session_device_type). These apply to session creation
+                and are restored afterward.
 
-                These apply to the creation of the session. Their
-                values in the Ati instance are restored afterward so
-                that they do not affect other sessions. They have no
-                effect when the session already exists.
+        Raises:
+            TypeError: If an unexpected keyword argument is passed.
+            ValueError: If name is not uppercase or already in sessions.
         """
         for key in kwargs:
             if key != "session24" and not key.startswith("session_"):
@@ -90,8 +85,7 @@ class Session():
     # Methods that act on the session
 
     async def drop(self):
-        """Drop this session.
-        """
+        """Drop this session."""
         self.__session_check()
         tns = self.__ati.get_tnz()
         self.__ati.drop("SESSION")
@@ -102,24 +96,61 @@ class Session():
         self.__ati = None
 
     def extract(self, *args, wc=None):
-        """See Ati.extract
+        """Extract text from the session screen.
+
+        See Ati.extract for full usage details.
+
+        Args:
+            *args: Positional arguments passed to Ati.extract.
+            wc: Optional wildcard character.
+
+        Returns:
+            The extracted text string or list of strings.
         """
         self.__session_check()
         return self.__ati.extract(*args, wc=wc)
 
     def scrhas(self, *args, wc=None):
-        """See Ati.scrhas
+        """Check if session screen contains text.
+
+        See Ati.scrhas for full usage details.
+
+        Args:
+            *args: Positional arguments passed to Ati.scrhas.
+            wc: Optional wildcard character.
+
+        Returns:
+            bool: True if screen contains the text, False otherwise.
         """
         self.__session_check()
         return self.__ati.scrhas(*args, wc=wc)
 
     def send(self, *args):
-        """See Ati.send
+        """Send keys and text to the session.
+
+        See Ati.send for full usage details.
+
+        Args:
+            *args: Strings and key sequences to send.
         """
         self.__session_check()
         return self.__ati.send(*args)
 
     async def wait(self, *args, keylock=False):
+        """Wait for a condition or timeout on this session.
+
+        Args:
+            *args: Optional timeout and/or condition callable.
+            keylock: Expected keylock state (True for locked, False for
+                unlocked, or None to ignore). Defaults to False.
+
+        Returns:
+            int: Wait return code (0 for timeout, 1 for satisfied,
+                12 for session lost).
+
+        Raises:
+            ValueError: If a boolean is passed as condition argument.
+        """
         if args and isinstance(args[-1], bool):
             raise ValueError("bool not supported")
 
@@ -128,6 +159,7 @@ class Session():
         if keylock is not None and args and callable(args[-1]):
             condition = args[-1]
             keylock = "1" if keylock else "0"
+
             def condition_and_keylock_check():
                 self.__session_check()
                 return self.keylock == keylock and condition()
@@ -137,6 +169,7 @@ class Session():
 
         elif keylock is not None:
             keylock = "1" if keylock else "0"
+
             def keylock_check():
                 self.__session_check()
                 return self.keylock == keylock
@@ -151,42 +184,36 @@ class Session():
 
     @property
     def name(self):
-        """The name of the session.
-        """
+        """The name of the session."""
         return self.__name
 
     @property
     def curcol(self):
-        """See Ati.curcol
-        """
+        """The cursor column of the session screen. See Ati.curcol."""
         self.__session_check()
         return self.__ati.curcol
 
     @property
     def currow(self):
-        """See Ati.currow
-        """
+        """The cursor row of the session screen. See Ati.currow."""
         self.__session_check()
         return self.__ati.currow
 
     @property
     def keylock(self):
-        """See Ati.keylock
-        """
+        """The keyboard lock status of the session. See Ati.keylock."""
         self.__session_check()
         return self.__ati.keylock
 
     @property
     def maxcol(self):
-        """See Ati.maxcol
-        """
+        """The maximum columns of the session screen. See Ati.maxcol."""
         self.__session_check()
         return self.__ati.maxcol
 
     @property
     def maxrow(self):
-        """See Ati.maxrow
-        """
+        """The maximum rows of the session screen. See Ati.maxrow."""
         self.__session_check()
         return self.__ati.maxrow
 
@@ -194,6 +221,9 @@ class Session():
 
     def __session_check(self):
         """Make this session the current session of Ati.
+
+        Raises:
+            RuntimeError: If session was dropped or lost.
         """
         if ati := self.__ati:
             if ati.session != self.__name:
@@ -213,7 +243,15 @@ def run(coro):
     """Run coroutine coro in a thread with a zti instance.
 
     When a zti instance cannot be created, coro is run directly.
-    Returns the result of coro or raises its exception.
+
+    Args:
+        coro: The coroutine to run.
+
+    Returns:
+        The result of the coroutine.
+
+    Raises:
+        Any exception raised by coro.
     """
     import asyncio
     from . import ati

@@ -1895,9 +1895,19 @@ class Tnz:
         return loop.run_until_complete(self._wait_async(timeout, zti, key))
 
     async def _wait_async(self, timeout=None, zti=None, key=None):
-        """Wait for event. Awaitable version of wait.
+        """Wait asynchronously for data stream events or timeout.
 
-        Returns after timeout seconds or when data is received.
+        Args:
+            timeout (float, optional): Maximum seconds to wait.
+            zti: Optional Zti instance to handle host-initiated DDM.
+            key: Optional key identifier for logging/tracing.
+
+        Returns:
+            bool: True if an event was processed or session lost,
+                False on timeout.
+
+        Raises:
+            TnzError: If another wait is already in progress.
         """
         self.__log_debug("tnz.wait(%r, %r, %r)", timeout, zti, key)
         self.__get_event_loop()  # ensure loop and event exist
@@ -1924,12 +1934,12 @@ class Tnz:
                 self.ddmrecv = zti.ddmrecv  # host-initiated get
                 self.ddmsend = zti.ddmsend  # host-initiated put
 
-            if not wait_event.is_set():  # else nothing to wait for
-                try:
-                    await asyncio.wait_for(wait_event.wait(), timeout)
-                except asyncio.TimeoutError:
-                    if not wait_event.is_set():  # unless set at the deadline
-                        self.__wait_rv = False
+            try:
+                await asyncio.wait_for(wait_event.wait(), timeout)
+
+            except asyncio.TimeoutError:
+                if not wait_event.is_set():  # if __wait_rv not set
+                    self.__wait_rv = False  # timed out
 
             if self.seslost:
                 return True
