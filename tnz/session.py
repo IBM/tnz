@@ -22,7 +22,7 @@ SPDX-License-Identifier: Apache-2.0
 """
 
 
-class Session():
+class Session:
     """A single Ati session.
 
     Methods of Ati that act on the current session are available
@@ -255,4 +255,5 @@ def run(coro):
     """
     import asyncio
     from . import ati
+
     return ati.run(asyncio.run, coro)

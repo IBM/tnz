@@ -1892,7 +1892,8 @@ class Tnz:
         Returns after timeout seconds or when data is received.
         """
         loop = self.__get_event_loop()
-        return loop.run_until_complete(self._wait_async(timeout, zti, key))
+        coro = self._wait_async(timeout, zti, key)
+        return loop.run_until_complete(coro)
 
     async def _wait_async(self, timeout=None, zti=None, key=None):
         """Wait asynchronously for data stream events or timeout.

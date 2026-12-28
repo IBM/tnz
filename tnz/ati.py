@@ -2515,7 +2515,7 @@ class Ati():
     def __refresh(self, timeout=0, keylock=True):
         """Perform I/O by calling __refresh_async in the event loop.
         Handle running the Zti cmdloop for user interaction."""
-        from .zti import ZtiMainThread  # TODO Make AtiMainThread instead?
+        from .zti import ZtiMainThread
 
         assert not self.__loop or not self.__loop.is_running()
         session = self.session

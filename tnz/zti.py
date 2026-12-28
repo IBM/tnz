@@ -144,7 +144,7 @@ class Zti(cmd.Cmd):
         self.__queue_main = None  # requests for main thread
         self.__queue_ati = None  # requests for ati thread
         self.__future = None
-        self.__interrupted = False  # run() interrupted by KeyboardInterrupt
+        self.__interrupted = False  # KeyboardInterrupt occurred
         self.__using_queue_ati = False
         self.__tty_mode = 0  # 0=shell, 1=prog
         self.__has_color = None
@@ -2099,9 +2099,10 @@ HELP and HELP KEYS commands for more information.
             return loop.run_until_complete(coro)
 
         future = asyncio.run_coroutine_threadsafe(coro, loop)
-        future.add_done_callback(self.__queue_main.put)  # wake up when done
+        future.add_done_callback(self.__queue_main.put)
         try:
-            self.__serve(self.__queue_main, future)  # until future is done
+            self.__serve(self.__queue_main, future)
+
         except BaseException:
             future.cancel()
             raise
@@ -2901,13 +2902,14 @@ HELP and HELP KEYS commands for more information.
         if self.__thread_ati is threading.current_thread():
             # current is ati thread and main thread processing requests
             return self.__request(
-                self.__queue_main, self.__queue_ati, fn, *args, **kwargs)
+                self.__queue_main, self.__queue_ati, fn, *args, **kwargs
+            )
 
         # not in ati thread, assume already in the main thread
         return fn(*args, **kwargs)
 
     async def __run_main_async(self, fn, *args, **kwargs):
-        """Execute fn(*args, **kwargs) in the main thread asynchronously.
+        """Execute a function in the main thread asynchronously.
 
         Args:
             fn: Function to execute.
@@ -2922,7 +2924,7 @@ HELP and HELP KEYS commands for more information.
         return await asyncio.wrap_future(future)
 
     def __serve(self, request_queue, done=None):
-        """Run requested functions from request_queue until told to stop.
+        """Process function requests from a queue until stopped.
 
         Args:
             request_queue: Queue yielding (future, fn, args, kwargs)
