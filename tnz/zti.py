@@ -1058,6 +1058,9 @@ class Zti(cmd.Cmd):
 
         self.__dirty_range(addr1, eaddr, tns=tns)
 
+    def get_names(self):
+        return dir(self)
+
     def help_keys(self):
         """Process the HELP KEYS command.
         """
@@ -2704,16 +2707,17 @@ HELP and HELP KEYS commands for more information.
         self.stdscr.refresh(_win_callback=self.__set_event_fn())
 
     def __register_macros(self):
+        import functools
         import importlib.util
-        import sys
         import types
 
-        macros_dir = os.getenv("ZTI_MACROS_DIR")
+        env_macros_dir = macros_dir = os.getenv("ZTI_MACROS_DIR")
         if macros_dir is None:
             macros_dir = os.path.expanduser("~/.zti-mac")
 
         if not os.path.isdir(macros_dir):
-            _logger.error(f"{macros_dir} is not a directory")
+            if macros_dir == env_macros_dir:  # if dir specified
+                _logger.error(f"{macros_dir} is not a directory")
             return
 
         for macro_file in os.listdir(macros_dir):
@@ -2742,29 +2746,30 @@ HELP and HELP KEYS commands for more information.
             macro_spec = importlib.util.spec_from_file_location(
                 f"module.{macro_name}", macro_path)
             macro_module = importlib.util.module_from_spec(macro_spec)
-            sys.modules[f"module.{macro_name}"] = macro_module
             macro_spec.loader.exec_module(macro_module)
 
             # Find the function
             if hasattr(macro_module, f"do_{macro_name}"):
-                def do_macro(zti, arg):
-                    self.__bg_wait_end()
-                    macro_func = getattr(macro_module,
-                                         f"do_{macro_name}")
-                    macro_func(zti, arg)
+                macro_func = getattr(macro_module, f"do_{macro_name}")
 
-                # Create a new bound method for the `Zti` class for this
-                # function
-                setattr(Zti, f"do_{macro_name}",
+                @functools.wraps(macro_func)
+                def do_macro(zti, arg, macro_func=macro_func):
+                    self.__bg_wait_end()
+                    with ati.ati.new_program(share_sessions=True):
+                        macro_func(zti, arg)
+
+                # Create a new bound method for this Zti instance for
+                # this function
+                setattr(self, f"do_{macro_name}",
                         types.MethodType(
                             do_macro,
                             self))
 
                 # Check if a corresponding help function exists
                 if hasattr(macro_module, f"help_{macro_name}"):
-                    # Create a new bound method for the `Zti` class
+                    # Create a new bound method for this Zti instance
                     # for this function
-                    setattr(Zti, f"help_{macro_name}",
+                    setattr(self, f"help_{macro_name}",
                             types.MethodType(
                                 getattr(macro_module,
                                         f"help_{macro_name}"),
