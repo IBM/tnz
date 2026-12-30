@@ -678,7 +678,12 @@ class Ati():
         """
         loop = self.__loop
         if not loop:
-            loop = asyncio.get_event_loop()
+            try:
+                loop = asyncio.get_event_loop()
+
+            except RuntimeError:  # >= Python 3.14 and no current loop
+                loop = asyncio.new_event_loop()
+
             self.__event = asyncio.Event()
             self.__loop = loop
 
@@ -695,7 +700,7 @@ class Ati():
         if name is None:
             name = self.__gv["SESSION"]
 
-        return self.__session_tnz.get(name, None)
+        return self.__session_tnz.get(str(name).upper().strip(), None)
 
     def keys(self):
         """Like dict.keys
@@ -738,6 +743,7 @@ class Ati():
             new_ati.__pgm_number = new_ati.__gv["pgm_seed"]
             new_ati.__inwhen = False
             new_ati.__ranwhen = False
+            new_ati.__whens = []
 
         else:  # do not share globals (nor internal variables)
             new_ati = Ati()
@@ -791,6 +797,7 @@ class Ati():
         self.__session_tnz[unam] = tns
         self.__gv["SESSION"] = unam
         del self.__session_tnz[session]
+        tns.name = unam
 
         self.__logresult("SESSION = %r", unam)
 
@@ -2652,7 +2659,6 @@ class Ati():
         lu_name = self["SESSION_LU_NAME"]  # __getitem__
         if lu_name:
             tns.lu_name = lu_name
-            tns.use_tn3270e = True
 
         device_type = self["SESSION_DEVICE_TYPE"]  # __getitem__
         if device_type:
