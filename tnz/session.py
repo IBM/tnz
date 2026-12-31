@@ -71,7 +71,7 @@ class Session:
             for key, value in kwargs.items():
                 unam = key.upper()
                 old[unam] = ati[unam]
-                ati.set(unam, value, trace=False)
+                ati.set(unam, value)
 
             ati._new_session(self.__name)
 
@@ -157,6 +157,7 @@ class Session:
         self.__session_check()
         assert keylock in (True, False, None)
         if keylock is not None and args and callable(args[-1]):
+            # Add KEYLOCK checking to conditional wait
             condition = args[-1]
             keylock = "1" if keylock else "0"
 
@@ -168,6 +169,8 @@ class Session:
             args[-1] = condition_and_keylock_check
 
         elif keylock is not None:
+            # Add KEYLOCK checking to unconditional wait
+            # TODO need to figure out ONERROR processing
             keylock = "1" if keylock else "0"
 
             def keylock_check():

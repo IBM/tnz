@@ -1915,30 +1915,6 @@ class Ati():
 
             12  Session lost or undefined.
         """
-        justtime = False
-        timeout = self.__gv["MAXWAIT"]
-        if len(args) == 0:
-            expr = False
-            justtime = True
-        elif len(args) == 1:
-            if args[0] is False:
-                expr = False
-            elif args[0] is True:
-                expr = True
-            elif callable(args[0]):
-                expr = args[0]
-            else:
-                timeout = self.__seconds(args[0])
-                expr = False
-                justtime = True
-        elif len(args) == 2:
-            timeout = self.__seconds(args[0])
-            expr = args[1]
-        else:
-            raise ValueError("wrong number of arguments")
-
-        self.__logcode("wait%s", str(args))
-
         session = self.session
         byte_count = 0
         if session in self.__session_tnz:
@@ -1948,38 +1924,12 @@ class Ati():
         else:
             session = ""
 
-        if expr in (True, False):
-            func = None
-        else:
-            func = expr
-            expr = False
-
-        again = True
-        tout = timeout
-        otime = time.time()
-        etime = otime+timeout
-        while again:
-            logger = self.__gv["logger"]
-            logger.debug("                >>> tout = %d", tout)
-
-            # maybe refresh satisfied the expression
-
-            if func is not None:
-                expr = func()
-                otime = time.time()
-
-            if expr:
-                break
-
+        for wl in self._wait_loop(*args):
             rval = self.__runwhens()
-
-            # maybe a WHEN satisfied the expression
-
-            if rval and func is not None:
-                expr = func()
-                otime = time.time()
-                if expr:
-                    break
+            if rval and wl.func is not None:
+                if wl.check_func():
+                    self.set("RC", "1", xtern=False)
+                    return 1
 
             nsession = self.session
             nbytecnt = 0
@@ -1988,56 +1938,18 @@ class Ati():
             else:
                 nsession = ""
 
-            ttime = self.__gv["WAITSLEEP"]
-            if func is not None:
-                ttime = max(0, otime+ttime-time.time())
-
-            tout = min(tout, ttime)
-            rrv = 0
             if nsession and nsession in self.__session_tnz:
                 if (session == nsession) and (byte_count == nbytecnt):
-                    rrv = self.__refresh(tout, keylock=False)
-            elif tout > 0:
-                if self.__loop:
-                    self.__loop.run_until_complete(asyncio.sleep(tout))
-                else:
-                    time.sleep(tout)
-
-            if rrv == -2:  # if force skip
-                self.__logerror(">> User SKIP")
-                break
-
-            if rrv == -1:  # if force timeout
-                self.__logerror(">> User TIMEOUT")
+                    wl.rrv = self.__refresh(wl.tout, keylock=False)
+            elif loop := self.__loop:
+                loop.run_until_complete(asyncio.sleep(wl.tout))
+            else:
+                time.sleep(wl.tout)
 
             session = nsession
             byte_count = nbytecnt
 
-            tout = etime - time.time()
-            if tout <= 0 or (rrv == -1):  # timeout or force timeout
-                ati_rc = 0
-                if self.__gv["ONERROR"] and not justtime:
-
-                    self.__logerror(">> WAIT TIMEOUT occurred")
-
-                    raise_it = True
-                    if self.connected and self.__zti:
-                        with self:  # push/pop global ati for zti
-                            raise_it = False
-                            rval = self.__zti.onerror()
-                            if rval is None:  # user force ati_rc=1
-                                ati_rc = 1
-
-                        self.__shell_mode()
-
-                    if raise_it:
-                        raise AtiError("WAIT TIMEOUT occurred")
-
-                self.set("RC", ati_rc, xtern=False)
-                return ati_rc
-
-        self.set("RC", "1", xtern=False)
-        return 1
+        return self.rc
 
     def when(self, *args):
         """ATI WHEN statement function.
@@ -2219,6 +2131,49 @@ class Ati():
             ValueError: If wrong number of arguments are passed.
             AtiError: If ONERROR is set and a wait timeout occurs.
         """
+        await self.__refresh_async()
+        tnz_dict = self.__session_tnz
+        assert (tns := self.get_tnz())
+        byte_count = self.__ses_bytes()
+
+        for wl in self._wait_loop(*args):
+            rval = False
+            # rval = self.__runwhens() FIXME TODO
+            if rval and wl.func is not None:
+                if wl.check_func():
+                    self.set("RC", "1", xtern=False)
+                    return 1
+
+            if tns and tns not in tnz_dict.values():
+                self.set("RC", "12", xtern=False)
+                return 12
+
+            nbytecnt = self.__ses_bytes(tns)
+            if byte_count == nbytecnt:
+                wl.rrv = await self.__refresh_async(
+                    wl.tout, keylock=False
+                )
+                if tns and tns not in tnz_dict.values():
+                    self.set("RC", "12", xtern=False)
+                    return 12
+
+            byte_count = nbytecnt
+
+        return self.rc
+
+    def _wait_loop(self, *args):
+        """Generator function for wait loop processing.
+
+        Args:
+            *args: Arguments passed to wait or _wait_async.
+
+        Yields:
+            _WaitLoop: Context object for the current loop iteration.
+
+        Raises:
+            ValueError: If wrong number of arguments are passed.
+            AtiError: If ONERROR is set and a wait timeout occurs.
+        """
         justtime = False
         timeout = self.__gv["MAXWAIT"]
         if len(args) == 0:
@@ -2243,26 +2198,20 @@ class Ati():
 
         self.__logcode("wait%s", str(args))
 
-        await self.__refresh_async()
-        tnz_dict = self.__session_tnz
-        assert (tns := self.get_tnz())
-        byte_count = tns.bytes_sent + tns.bytes_received
-
         if expr in (True, False):
             func = None
         else:
             func = expr
             expr = False
 
-        again = True
+        wl = _WaitLoop(func)
         tout = timeout
         otime = time.time()
-        etime = otime+timeout
-        while again:
-            logger = self.__gv["logger"]
-            logger.debug("                >>> tout = %d", tout)
+        etime = otime + timeout
+        logger = self.__gv["logger"]
 
-            # maybe refresh satisfied the expression
+        while True:
+            logger.debug("                >>> tout = %d", tout)
 
             if func is not None:
                 expr = func()
@@ -2271,54 +2220,31 @@ class Ati():
             if expr:
                 break
 
-            rval = False
-            # rval = self.__runwhens() FIXME TODO
-
-            # maybe a WHEN satisfied the expression
-
-            if rval and func is not None:
-                expr = func()
-                otime = time.time()
-                if expr:
-                    break
-
-            if not any(v is tns for v in tnz_dict.values()):
-                self.set("RC", "12", xtern=False)
-                return 12
-
-            nbytecnt = tns.bytes_sent + tns.bytes_received
             ttime = self.__gv["WAITSLEEP"]
             if func is not None:
-                ttime = max(0, otime+ttime-time.time())
+                ttime = max(0, otime + ttime - time.time())
 
-            tout = min(tout, ttime)
-            rrv = 0
-            if byte_count == nbytecnt:
-                rrv = await self.__refresh_async(tout, keylock=False)
-                if not any(v is tns for v in tnz_dict.values()):
-                    self.set("RC", "12", xtern=False)
-                    return 12
+            wl.tout = min(tout, ttime)
+            wl.rrv = 0
+            yield wl
 
-            if rrv == -2:  # if force skip
+            if wl.rrv == -2:  # if force skip
                 self.__logerror(">> User SKIP")
                 break
 
-            if rrv == -1:  # if force timeout
+            if wl.rrv == -1:  # if force timeout
                 self.__logerror(">> User TIMEOUT")
 
-            byte_count = nbytecnt
             tout = etime - time.time()
-            if tout <= 0 or (rrv == -1):  # timeout or force timeout
+            if tout <= 0 or (wl.rrv == -1):  # timeout or force timeout
                 ati_rc = 0
                 if self.__gv["ONERROR"] and not justtime:
-
                     self.__logerror(">> WAIT TIMEOUT occurred")
-
                     raise_it = True
                     if self.connected and self.__zti:
                         with self:  # push/pop global ati for zti
                             raise_it = False
-                            rval = self.__zti.onerror()  # FIXME
+                            rval = self.__zti.onerror()
                             if rval is None:  # user force ati_rc=1
                                 ati_rc = 1
 
@@ -2328,10 +2254,10 @@ class Ati():
                         raise AtiError("WAIT TIMEOUT occurred")
 
                 self.set("RC", ati_rc, xtern=False)
-                return ati_rc
+                return
 
         self.set("RC", "1", xtern=False)
-        return 1
+        return
 
     # private methods
 
@@ -2734,10 +2660,10 @@ class Ati():
 
         return True
 
-    def __ses_bytes(self):
+    def __ses_bytes(self, tns=None):
         """Get bytes sent/received for current session
         """
-        tns = self.get_tnz()
+        tns = tns if tns else self.get_tnz()
         if not tns:
             return 0
 
@@ -3820,6 +3746,21 @@ class Ati():
 
     __ati_stack = []
     __GLOBAL = {}  # use as value in __uv to indicate to look in __gv
+
+
+class _WaitLoop():
+    """Context object yielded by Ati._wait_loop."""
+
+    def __init__(self, func):
+        self.func = func
+        self.tout = 0
+        self.rrv = 0
+
+    def check_func(self):
+        """Evaluate func if present and return boolean result."""
+        if self.func is not None:
+            return bool(self.func())
+        return False
 
 
 class _AtiConst():
