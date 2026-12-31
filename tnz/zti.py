@@ -60,6 +60,7 @@ import concurrent.futures
 import inspect
 import logging
 import os
+import pathlib
 import platform
 import queue
 import re
@@ -184,6 +185,8 @@ class Zti(cmd.Cmd):
             Zti._zti = self
 
         self.__install_plugins()
+
+        self.__register_macros()
 
     # Methods
 
@@ -1091,6 +1094,9 @@ class Zti(cmd.Cmd):
             eaddr = addr  # only field that exists
 
         self.__dirty_range(addr1, eaddr, tns=tns)
+
+    def get_names(self):
+        return dir(self)
 
     def help_keys(self):
         """Process the HELP KEYS command.
@@ -2865,6 +2871,75 @@ HELP and HELP KEYS commands for more information.
             self.__cur_curs_vis = self.__prog_curs_vis
 
         self.stdscr.refresh(_win_callback=self.__set_event_fn())
+
+    def __register_macros(self):
+        import functools
+        import importlib.util
+        import types
+
+        env_macros_dir = macros_dir = os.getenv("ZTI_MACROS_DIR")
+        if macros_dir is None:
+            macros_dir = os.path.expanduser("~/.zti-mac")
+
+        if not os.path.isdir(macros_dir):
+            if macros_dir == env_macros_dir:  # if dir specified
+                _logger.error(f"{macros_dir} is not a directory")
+            return
+
+        for macro_file in os.listdir(macros_dir):
+            macro_file_path = pathlib.PurePath(macro_file)
+
+            if macro_file_path.suffix != ".py":
+                continue
+
+            macro_name = macro_file_path.stem
+
+            # Ignore macros with uppercase letters or
+            # spaces
+            if ' ' in macro_name or not macro_name.islower():
+                continue
+
+            # Ignore macros which already exist
+            if f"do_{macro_name}" in self.get_names():
+                _logger.warning(f"Function with name do_{macro_name}"
+                                " already exists, macro registration"
+                                " failed")
+                continue
+
+            macro_path = os.path.join(macros_dir, macro_file)
+
+            # Import the user macro as a module
+            macro_spec = importlib.util.spec_from_file_location(
+                f"module.{macro_name}", macro_path)
+            macro_module = importlib.util.module_from_spec(macro_spec)
+            macro_spec.loader.exec_module(macro_module)
+
+            # Find the function
+            if hasattr(macro_module, f"do_{macro_name}"):
+                macro_func = getattr(macro_module, f"do_{macro_name}")
+
+                @functools.wraps(macro_func)
+                def do_macro(zti, arg, macro_func=macro_func):
+                    self.__bg_wait_end()
+                    with ati.ati.new_program(share_sessions=True):
+                        macro_func(zti, arg)
+
+                # Create a new bound method for this Zti instance for
+                # this function
+                setattr(self, f"do_{macro_name}",
+                        types.MethodType(
+                            do_macro,
+                            self))
+
+                # Check if a corresponding help function exists
+                if hasattr(macro_module, f"help_{macro_name}"):
+                    # Create a new bound method for this Zti instance
+                    # for this function
+                    setattr(self, f"help_{macro_name}",
+                            types.MethodType(
+                                getattr(macro_module,
+                                        f"help_{macro_name}"),
+                                self))
 
     def __request(self, to_queue, from_queue, fn, *args, **kwargs):
         """Queue fn to to_queue and wait for it to complete.
