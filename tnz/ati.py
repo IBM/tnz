@@ -318,7 +318,6 @@ class Ati():
             "WAITSLEEP": 1,
             "MAXWAIT": 120,
             "SESLOST": "",
-            "seslost": [],
             "SCRUPDATE": 0,
             "ARG": "",  # ?
             "DISPLAY": "NONE",
@@ -404,11 +403,6 @@ class Ati():
 
         RETURN CODES
             Not affected
-
-        Usage Notes:
-
-            - Do NOT drop SESSION when running in an asyncio event loop.
-              Socket shutdown will be incomplete.
         """
         self.__logcode("drop%s", args)
 
@@ -1237,14 +1231,16 @@ class Ati():
                         raise AtiError("no reset but keylock in loop")
 
                 self.__refresh(tout)
-                # FIXME what if different tns/session now?
-                if self.__sescheck():
+                if self.__sescheck(tns=tns):
                     return 12
 
                 tout = etime - time.time()
                 if tout <= 0:
-                    self.__sescheck(14)
+                    self.__sescheck(14, tns=tns)
                     return 14
+
+                if tns is not self.get_tnz():
+                    raise RuntimeError("keyunlock session change")
 
         if r_c:
             tns.set_cursor_position(*r_c)
@@ -1643,12 +1639,12 @@ class Ati():
             except RuntimeError:
                 # do a full refresh without really suspending
                 self.__refresh()  # good practice?
-                # FIXME what if different tns/session now?
+
         else:
-            self.__refresh_vars()
+            self.__refresh_vars(tns)
 
         if not sent or sent_sescheck:
-            if self.__sescheck():
+            if self.__sescheck(tns=tns):
                 return 12
 
         if sendstr == value:
@@ -1661,11 +1657,6 @@ class Ati():
 
     def set(self, name, value, xtern=True, trace=None, verifycert=None):
         """Set an ATI-like variable.
-
-        Usage Notes:
-
-            - Do NOT set SESSION to establish a new session when running
-              in an asyncio event loop.
         """
         rval = None
         if xtern and trace is not False:
@@ -1790,7 +1781,7 @@ class Ati():
             raise AtiError(unam+" is read-only")
 
         elif unam == "SESLOST":
-            self.__drop_session()
+            self.__drop_session(value)
             self.__gv[unam] = value
 
         elif unam in self.__ikeys:
@@ -1949,7 +1940,7 @@ class Ati():
             session = nsession
             byte_count = nbytecnt
 
-        return self.rc
+        return int(self.rc)
 
     def when(self, *args):
         """ATI WHEN statement function.
@@ -2097,23 +2088,6 @@ class Ati():
 
     # internal methods
 
-    def _new_session(self, name, /, *, verifycert=None):
-        """Create and connect a new session in the event loop.
-
-        Args:
-            name: The name of the session.
-            verifycert: Optional SSL certificate verification setting.
-
-        Raises:
-            AtiError: If session name already exists or connect fails.
-        """
-        self.__set_session(
-            name,
-            check=True,
-            lognew=True,
-            verifycert=verifycert,
-        )
-
     async def _wait_async(self, *args):
         """Wait asynchronously for a time limit or condition.
 
@@ -2159,7 +2133,7 @@ class Ati():
 
             byte_count = nbytecnt
 
-        return self.rc
+        return int(self.rc)
 
     def _wait_loop(self, *args):
         """Generator function for wait loop processing.
@@ -2309,31 +2283,21 @@ class Ati():
         while self.__session_tnz:
             self.__drop_session()
 
-    def __drop_session(self):
+    def __drop_session(self, session=None):
         """perform the DROP SESSION function
 
         Caller has verified a session is active.
         """
-        self.__bytecnt += self.__ses_bytes()
-        # self.__logresult("Network Bytes: %d", self.__bytecnt)
-
-        session = self.session
-        if session in self.__gv["seslost"]:
-            self.__gv["seslost"].remove(session)
+        self.__bytecnt += self.__ses_bytes(self.get_tnz(session))
+        session = session if session else self.session
 
         # pick the next session
         if self.__session_tnz:
-            found_current = False
-            for k in self.__session_tnz:
-                if found_current:
-                    next_session = k
-                    break
+            idx = 0
+            if session in (sessions := list(self.__session_tnz)):
+                idx = (sessions.index(session) + 1) % len(sessions)
 
-                if k == session:
-                    found_current = True
-
-            else:
-                next_session = next(iter(self.__session_tnz))
+            next_session = sessions[idx]
 
         tns = self.__session_tnz.pop(session, None)
         if not self.__session_tnz:
@@ -2345,13 +2309,13 @@ class Ati():
         self.__refresh_vars()
         if tns:
             tns.shutdown()
-            try:
-                asyncio.get_running_loop()
-            except RuntimeError:  # no loop is running
+            if not self.__loop.is_running():
                 while not tns.seslost:
                     tns.wait()
 
                 tns.seslost = True  # clear any exc that may ref tns
+
+        # elif connected and zti, show session? TODO
 
     def __loctag(self):
         frame = inspect.currentframe()
@@ -2557,18 +2521,26 @@ class Ati():
                 logger.debug("end __refresh(%d) endtime", timeout)
                 return 0  # timeout
 
-    def __refresh_vars(self):
-        tns = self.get_tnz()
-        if tns:
-            self.__gv["MAXROW"] = tns.maxrow
-            self.__gv["MAXCOL"] = tns.maxcol
-            currow, curcol = divmod(tns.curadd, tns.maxcol)
-            self.__gv["CURROW"] = currow + 1
-            self.__gv["CURCOL"] = curcol + 1
-            if tns.pwait or tns.system_lock_wait:
-                self.__gv["KEYLOCK"] = "1"
-            else:
-                self.__gv["KEYLOCK"] = "0"
+    def __refresh_vars(self, tns=None):
+        if not (current_tns := self.get_tnz()):
+            return (0, 0, 0, 0, "0")
+
+        tns = tns if tns else current_tns
+        maxrow = tns.maxrow
+        maxcol = tns.maxcol
+        currow, curcol = divmod(tns.curadd, maxcol)
+        currow += 1
+        curcol += 1
+        keylock = str(int(bool(tns.pwait or tns.system_lock_wait)))
+
+        if current_tns is tns:
+            self.__gv["MAXROW"] = maxrow
+            self.__gv["MAXCOL"] = maxcol
+            self.__gv["CURROW"] = currow
+            self.__gv["CURCOL"] = curcol
+            self.__gv["KEYLOCK"] = keylock
+
+        return (maxrow, maxcol, currow, curcol, keylock)
 
     def __runwhens(self):
         logger = self.__gv["logger"]
@@ -2606,7 +2578,7 @@ class Ati():
         logger.debug("end _runwhens")
         return self.__ranwhen
 
-    def __sescheck(self, ati_rc=12, trace=None):
+    def __sescheck(self, ati_rc=12, trace=None, tns=None):
         """Utility function to check session status.
            Input ati_rc=14 _forces_ a seslost condition.
         """
@@ -2615,21 +2587,24 @@ class Ati():
             pass
 
         else:
-            session = self.session
-            tns = self.get_tnz(session)
+            tns = tns if tns else self.get_tnz()
             if tns and not tns.seslost and ati_rc != 14:
                 return False
 
             # set SESLOST and DROP SESSION
             if tns:
+                d = self.__session_tnz
+                names = [k for k, v in d.items() if v is tns]
+                session = names[0] if names else tns.name
                 ses_exc = tns.seslost
                 if not ses_exc or ses_exc is True:
                     ses_exc = None
-            else:
-                ses_exc = None
 
-            self.ses_exc = ses_exc
-            self.set("SESLOST", session, xtern=False, trace=trace)
+                self.ses_exc = ses_exc
+                self.set("SESLOST", session, xtern=False, trace=trace)
+            else:
+                self.ses_exc = None
+                session = "NONE"
 
         lostwarncnt = self.__gv["lostwarncnt"] + 1
         maxlostwarn = self.__gv["MAXLOSTWARN"]
@@ -2669,13 +2644,7 @@ class Ati():
 
         return tns.bytes_sent + tns.bytes_received
 
-    def __set_session(
-        self,
-        name,
-        verifycert,
-        lognew,
-        check=False,
-    ):
+    def __set_session(self, name, verifycert, lognew):
         unam = str(name).upper().strip()
 
         if not unam:
@@ -2693,20 +2662,18 @@ class Ati():
         if (unam in self.__session_tnz or
                 (unam == self.session and unam != "NONE")):
             # existing session
-            if check:
-                raise AtiError(f"Session {unam} established previously")
 
             if verifycert is not None:
                 raise AtiError("Used verifycert with old session")
 
             self.__gv["SESSION"] = unam
+            tns = self.get_tnz(unam)
             try:
                 asyncio.get_running_loop()
             except RuntimeError:
                 self.__refresh()
-                # FIXME what if different tns/session now?
 
-            if self.__sescheck(trace=False):
+            if self.__sescheck(trace=False, tns=tns):
                 return
 
             self.rc = 1
@@ -2773,9 +2740,6 @@ class Ati():
 
         if not tns:
             self.__sescheck(8, trace=False)
-            if check:
-                raise AtiError(f"Session {unam} connect failed")
-
             return
 
         self.__session_tnz[unam] = tns
@@ -2821,8 +2785,7 @@ class Ati():
 
         if not loop_is_running:
             self.__refresh()
-            # FIXME what if different tns/session now?
-            if not self.__sescheck(8, trace=False):
+            if not self.__sescheck(8, trace=False, tns=tns):
                 self.rc = 0
 
     def __shell_mode(self):

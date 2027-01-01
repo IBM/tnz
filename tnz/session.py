@@ -73,7 +73,9 @@ class Session:
                 old[unam] = ati[unam]
                 ati.set(unam, value)
 
-            ati._new_session(self.__name)
+            ati.set("SESSION", self.__name)
+            if int(ati.rc) != 0:
+                raise RuntimeError("error establishing session")
 
         finally:
             for unam, value in old.items():
