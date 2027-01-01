@@ -1891,12 +1891,30 @@ class Tnz:
 
         Returns after timeout seconds or when data is received.
         """
-        self.__log_debug("tnz.wait(%r, %r, %r)", timeout, zti, key)
         loop = self.__get_event_loop()
+        coro = self._wait_async(timeout, zti, key)
+        return loop.run_until_complete(coro)
+
+    async def _wait_async(self, timeout=None, zti=None, key=None):
+        """Wait asynchronously for data stream events or timeout.
+
+        Args:
+            timeout (float, optional): Maximum seconds to wait.
+            zti: Optional Zti instance to handle host-initiated DDM.
+            key: Optional key identifier for logging/tracing.
+
+        Returns:
+            bool: True if an event was processed or session lost,
+                False on timeout.
+
+        Raises:
+            TnzError: If another wait is already in progress.
+        """
+        self.__log_debug("tnz.wait(%r, %r, %r)", timeout, zti, key)
+        self.__get_event_loop()  # ensure loop and event exist
         wait_event = self._event
         if not wait_event and self.__connect_task:
-            loop.stop()
-            loop.run_forever()
+            await asyncio.sleep(0)  # let the connect task run
             wait_event = self._event
 
         if not wait_event:
@@ -1910,16 +1928,6 @@ class Tnz:
         if self.__waiting:
             raise TnzError("Already waiting")
 
-        if timeout is None:
-            timeout_handle = None
-        else:
-            def callback():
-                if not wait_event.is_set():
-                    self.__wait_rv = False
-                    wait_event.set()
-
-            timeout_handle = loop.call_later(timeout, callback)
-
         try:
             self.__waiting = True
             if zti:
@@ -1927,7 +1935,13 @@ class Tnz:
                 self.ddmrecv = zti.ddmrecv  # host-initiated get
                 self.ddmsend = zti.ddmsend  # host-initiated put
 
-            self.__loop.run_until_complete(wait_event.wait())
+            try:
+                await asyncio.wait_for(wait_event.wait(), timeout)
+
+            except asyncio.TimeoutError:
+                if not wait_event.is_set():  # if __wait_rv not set
+                    self.__wait_rv = False  # timed out
+
             if self.seslost:
                 return True
 
@@ -1941,9 +1955,6 @@ class Tnz:
                 self.__zti = None
                 self.ddmrecv = False
                 self.ddmsend = False
-
-            if timeout_handle:
-                timeout_handle.cancel()
 
     def word_at(self, address):
         """Return the word at the input address.
