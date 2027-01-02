@@ -13,6 +13,14 @@ Use environment variable `SESSION_SSL_VERIFY=hostname` to require that
 the certificate hostname match the requested hostname. Note that this
 also requires that the server provide a trusted certificate.
 
+Use environment variable `SESSION_SSL_PIN=1` to enable Trust On First
+Use (TOFU) certificate pinning. On the first TLS connection to a host
+and port without an existing pin, the server certificate's SHA-256
+fingerprint is saved to `~/.config/tnz/known_hosts` (or the path set in
+`SESSION_SSL_KNOWN_HOSTS`). Whenever a pinned fingerprint exists for a
+host and port, subsequent TLS connections verify the server certificate
+against the pinned fingerprint and refuse to connect on mismatch.
+
 Optionally, you can use environment variable `SESSION_SSL_MINIMUM_TLS`
 to set the minimum TLS version that the client will accept. For example,
 `export SESSION_SSL_MINIMUM_TLS=1.2`.
