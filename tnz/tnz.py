@@ -4513,6 +4513,7 @@ class Tnz:
                         transport, self.__host, self.__port
                     )
                 except ssl.SSLError:
+                    self.__cert_pinned = False
                     transport.abort()
                     raise
         except asyncio.CancelledError:
@@ -5023,9 +5024,15 @@ def _save_pinned_fingerprint(host, port, fingerprint, path=None):
     parent = os.path.dirname(kh_path)
     if parent:
         os.makedirs(parent, exist_ok=True)
+    needs_nl = False
+    if os.path.isfile(kh_path) and os.path.getsize(kh_path) > 0:
+        with open(kh_path, "rb") as kh_bin:
+            kh_bin.seek(-1, os.SEEK_END)
+            needs_nl = kh_bin.read(1) != b"\n"
     host_key = _format_host_key(host, port)
+    prefix = "\n" if needs_nl else ""
     with open(kh_path, "a", encoding="utf-8") as kh_file:
-        kh_file.write(f"{host_key} sha256:{fingerprint}\n")
+        kh_file.write(f"{prefix}{host_key} sha256:{fingerprint}\n")
 
 
 def bit6(control_int):
