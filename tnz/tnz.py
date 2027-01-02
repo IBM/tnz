@@ -8,8 +8,10 @@ Usage:
 Environment variables used:
     SESSION_PS_SIZE
     SESSION_SECLEVEL
+    SESSION_SSL_KNOWN_HOSTS
     SESSION_SSL_MAXIMUM_TLS
     SESSION_SSL_MINIMUM_TLS
+    SESSION_SSL_PIN
     SESSION_SSL_VERIFY
     TNZ_COLORS
     TNZ_LOGGING
@@ -22,6 +24,7 @@ SPDX-License-Identifier: Apache-2.0
 
 import asyncio
 import enum
+import hashlib
 import json
 import logging
 import os
@@ -99,9 +102,12 @@ class Tnz:
 
         self.__secure = False
         self.__cert_verified = False
+        self.__cert_pinned = False
         self.__start_tls_hostname = None
         self.__start_tls_completed = False
         self.__host_verified = False
+        self.__host = None
+        self.__port = None
         self._event = None
         self.__loop = None
         self.__connect_task = None
@@ -389,7 +395,10 @@ class Tnz:
 
         self.__secure = False
         self.__cert_verified = False
+        self.__cert_pinned = False
         self.__host_verified = False
+        self.__host = host
+        self.__port = port
 
         def _connection_made(_, transport):
             self._transport = transport
@@ -437,7 +446,14 @@ class Tnz:
                 """
                 self._log_warn("resume_writing")
 
-        context = self.__create_context(verifycert) if secure else None
+        pinned = (
+            _get_pinned_fingerprint(host, port) is not None
+            if secure else False
+        )
+        context = (
+            self.__create_context(verifycert, pinned=pinned)
+            if secure else None
+        )
         coro = self.__connect(_TnzProtocol, host, port, context)
         self.__connect_task = self.__get_event_loop().create_task(coro)
 
@@ -2301,7 +2317,16 @@ class Tnz:
 
         elif data == b"\xff\xfa\x2e\x01":  # IAC SB ...
             self.__log_info("i<< START_TLS FOLLOWS")
-            coro = self.__start_tls(self.__create_context())
+            has_pin = (
+                self.__host is not None
+                and self.__port is not None
+                and _get_pinned_fingerprint(
+                    self.__host, self.__port
+                ) is not None
+            )
+            coro = self.__start_tls(
+                self.__create_context(pinned=has_pin)
+            )
             self.__connect_task = self.__loop.create_task(coro)
 
         elif data[0] == 255 and 241 <= data[1] <= 249:  # IAC command
@@ -3650,8 +3675,20 @@ class Tnz:
         # connect
 
         try:
-            await loop.create_connection(protocol, host, port,
-                                         ssl=ssl_context)
+            transport, _ = await loop.create_connection(
+                protocol, host, port, ssl=ssl_context
+            )
+            if ssl_context:
+                try:
+                    self.__verify_or_pin_cert(transport, host, port)
+                except ssl.SSLError:
+                    self._transport = None
+                    self.__secure = False
+                    self.__cert_verified = False
+                    self.__cert_pinned = False
+                    self.__host_verified = False
+                    transport.abort()
+                    raise
 
         except asyncio.CancelledError:
             self.seslost = True
@@ -3668,7 +3705,7 @@ class Tnz:
             if self.__connect_task is task:
                 self.__connect_task = None
 
-    def __create_context(self, verifycert=None):
+    def __create_context(self, verifycert=None, pinned=False):
         """Create an SSL context for a session.
 
         Uses environment variables to determine context options.
@@ -3684,18 +3721,22 @@ class Tnz:
             context.set_ciphers(f"DEFAULT@SECLEVEL={seclevel}")
 
         ssl_verify = getenv("SESSION_SSL_VERIFY", "")
-        context.check_hostname = ssl_verify == "hostname"
-
-        if verifycert is None:
-            if not ssl_verify and context.check_hostname:
-                verifycert = True
-            else:
-                verifycert = ssl_verify in ("cert", "hostname")
-
-        if verifycert:
-            context.verify_mode = ssl.CERT_REQUIRED
-        else:
+        if pinned:
+            context.check_hostname = False
             context.verify_mode = ssl.CERT_NONE
+        else:
+            context.check_hostname = ssl_verify == "hostname"
+
+            if verifycert is None:
+                if not ssl_verify and context.check_hostname:
+                    verifycert = True
+                else:
+                    verifycert = ssl_verify in ("cert", "hostname")
+
+            if verifycert:
+                context.verify_mode = ssl.CERT_REQUIRED
+            else:
+                context.verify_mode = ssl.CERT_NONE
 
         if tls_version := getenv("SESSION_SSL_MINIMUM_TLS"):
             attr = f"TLSv{tls_version.replace('.', '_')}"
@@ -4466,6 +4507,14 @@ class Tnz:
                 context,
                 server_hostname=server_hostname,
             )
+            if self.__host is not None and self.__port is not None:
+                try:
+                    self.__verify_or_pin_cert(
+                        transport, self.__host, self.__port
+                    )
+                except ssl.SSLError:
+                    transport.abort()
+                    raise
         except asyncio.CancelledError:
             self.seslost = True
             self._event.set()
@@ -4489,6 +4538,36 @@ class Tnz:
         finally:
             if self.__connect_task is task:
                 self.__connect_task = None
+
+    def __verify_or_pin_cert(self, transport, host, port):
+        """Verify peer cert against known_hosts or pin on first use."""
+        expected = _get_pinned_fingerprint(host, port)
+        pin_new = _pin_enabled()
+        if expected is None and not pin_new:
+            return
+
+        host_key = _format_host_key(host, port)
+        ssl_obj = transport.get_extra_info("ssl_object")
+        cert_der = (
+            ssl_obj.getpeercert(binary_form=True) if ssl_obj else None
+        )
+        if not cert_der:
+            raise ssl.SSLError(
+                f"No peer certificate received from {host_key}"
+            )
+
+        actual = _cert_fingerprint(cert_der)
+        if expected is not None:
+            if actual != expected:
+                raise ssl.SSLError(
+                    f"TLS certificate fingerprint mismatch for "
+                    f"{host_key}: expected sha256:{expected}, "
+                    f"got sha256:{actual}"
+                )
+            self.__cert_pinned = True
+        elif pin_new:
+            _save_pinned_fingerprint(host, port, actual)
+            self.__cert_pinned = True
 
     def __tab(self, saddr, eaddr=None):
         """Process tab action starting at input address.
@@ -4731,6 +4810,12 @@ class Tnz:
     # Readonly properties
 
     @property
+    def cert_pinned(self):
+        """Bool indicating if secure and cert was verified via pin.
+        """
+        return self.__cert_pinned
+
+    @property
     def cert_verified(self):
         """Bool indicating if secure and cert was verified as trusted.
         """
@@ -4876,6 +4961,72 @@ class TnzTransferError(TnzError):
 
 
 # Functions
+
+def _known_hosts_path():
+    """Return path to known_hosts file for TLS cert pinning."""
+    path = os.environ.get("SESSION_SSL_KNOWN_HOSTS")
+    if path:
+        return os.path.expanduser(path)
+    return os.path.expanduser("~/.config/tnz/known_hosts")
+
+
+def _format_host_key(host, port):
+    """Format host and port as a known_hosts key."""
+    host = host.lower()
+    if ":" in host and not host.startswith("["):
+        return f"[{host}]:{port}"
+    return f"{host}:{port}"
+
+
+def _normalize_fingerprint(fp):
+    """Normalize a SHA-256 fingerprint string to lowercase hex."""
+    cleaned = fp.strip()
+    if cleaned.lower().startswith("sha256:"):
+        cleaned = cleaned[7:]
+    cleaned = cleaned.replace(":", "").lower()
+    return cleaned
+
+
+def _cert_fingerprint(cert_der):
+    """Return lowercase SHA-256 hex digest of DER certificate."""
+    return hashlib.sha256(cert_der).hexdigest()
+
+
+def _pin_enabled():
+    """Return True if TOFU certificate pinning is enabled."""
+    val = os.environ.get("SESSION_SSL_PIN", "").strip().lower()
+    return val in ("1", "true", "yes", "on")
+
+
+def _get_pinned_fingerprint(host, port, path=None):
+    """Look up pinned SHA-256 fingerprint for host and port."""
+    if not host or port is None:
+        return None
+    kh_path = path or _known_hosts_path()
+    if not os.path.isfile(kh_path):
+        return None
+    target_key = _format_host_key(host, port)
+    with open(kh_path, encoding="utf-8") as kh_file:
+        for line in kh_file:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            parts = stripped.split()
+            if len(parts) >= 2 and parts[0].lower() == target_key:
+                return _normalize_fingerprint(parts[1])
+    return None
+
+
+def _save_pinned_fingerprint(host, port, fingerprint, path=None):
+    """Save a SHA-256 fingerprint for host and port to known_hosts."""
+    kh_path = path or _known_hosts_path()
+    parent = os.path.dirname(kh_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    host_key = _format_host_key(host, port)
+    with open(kh_path, "a", encoding="utf-8") as kh_file:
+        kh_file.write(f"{host_key} sha256:{fingerprint}\n")
+
 
 def bit6(control_int):
     """Translate 6-bit control characters to printable characters.
